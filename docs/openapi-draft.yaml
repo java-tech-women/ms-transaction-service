@@ -1,0 +1,475 @@
+openapi: 3.0.3
+
+info:
+  title: System-transaction-service API
+  description: |
+    Microservicio responsable de procesar transacciones financieras (consignaciones y retiros).
+
+    **Flujo de procesamiento:**
+    1. Valida la cuenta vía `System-product-service` (C-REST-002)
+    2. Si la validación es exitosa, actualiza el saldo (C-REST-003)
+    3. Si la actualización es exitosa, emite el evento `transaction.completed` en Kafka (C-EVENT-001)
+
+    **Todos los endpoints requieren autenticación JWT emitido por Keycloak.**
+  version: 1.0.0
+  contact:
+    name: Arquitecto / Líder Técnico
+
+servers:
+  - url: http://localhost:8084
+    description: Entorno local de desarrollo
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: transactions
+    description: Operaciones sobre transacciones financieras
+
+paths:
+
+  /api/v1/transactions:
+
+    post:
+      tags:
+        - transactions
+      summary: Procesar una transacción financiera
+      description: |
+        Recibe una solicitud de **consignación** o **retiro** sobre una cuenta.
+
+        **Flujo interno:**
+        1. Persiste la transacción en estado `PENDING`
+        2. Valida la cuenta en `product-service` (C-REST-002)
+        3. Si válida, actualiza el saldo en `product-service` (C-REST-003)
+        4. Actualiza la transacción a `COMPLETED` y emite evento Kafka
+        5. Retorna `201 Created` con el detalle completo de la transacción
+
+        **Reglas de negocio:**
+        - `CONSIGNACION`: requiere cuenta existente y en estado `ACTIVA`
+        - `RETIRO`: requiere cuenta `ACTIVA` y saldo suficiente (`currentBalance >= amount`)
+        - `amount` debe ser estrictamente mayor a `0`
+      operationId: createTransaction
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTransactionRequest'
+            examples:
+              consignacion:
+                summary: Consignación de $200.00
+                value:
+                  accountId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                  transactionType: "CONSIGNACION"
+                  amount: 200.00
+              retiro:
+                summary: Retiro de $150.00
+                value:
+                  accountId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                  transactionType: "RETIRO"
+                  amount: 150.00
+      responses:
+        '201':
+          description: Transacción procesada y persistida exitosamente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionResponse'
+              example:
+                id: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+                accountId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                transactionType: "CONSIGNACION"
+                amount: 200.00
+                balanceBefore: 500.00
+                balanceAfter: 700.00
+                status: "COMPLETED"
+                requestPayload:
+                  amount: 200.00
+                  operationType: "CREDIT"
+                responsePayload:
+                  accountId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                  previousBalance: 500.00
+                  newBalance: 700.00
+                  operationType: "CREDIT"
+                timestamp: "2026-04-20T15:30:00Z"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+    get:
+      tags:
+        - transactions
+      summary: Consultar transacciones por cuenta
+      description: |
+        Retorna la lista completa de transacciones asociadas a una cuenta,
+        ordenadas por `timestamp` descendente (más reciente primero).
+
+        Retorna lista vacía (`[]`) si la cuenta no tiene transacciones.
+        No valida si la cuenta existe en `product-service`.
+      operationId: getTransactionsByAccount
+      parameters:
+        - $ref: '#/components/parameters/AccountIdQueryParam'
+      responses:
+        '200':
+          description: Lista de transacciones de la cuenta (puede ser vacía)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TransactionResponse'
+              examples:
+                conTransacciones:
+                  summary: Cuenta con transacciones
+                  value:
+                    - id: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+                      accountId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                      transactionType: "CONSIGNACION"
+                      amount: 200.00
+                      balanceBefore: 500.00
+                      balanceAfter: 700.00
+                      status: "COMPLETED"
+                      requestPayload:
+                        amount: 200.00
+                        operationType: "CREDIT"
+                      responsePayload:
+                        accountId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                        previousBalance: 500.00
+                        newBalance: 700.00
+                        operationType: "CREDIT"
+                      timestamp: "2026-04-20T15:30:00Z"
+                    - id: "1a2b3c4d-5e6f-7890-abcd-ef1234567890"
+                      accountId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                      transactionType: "RETIRO"
+                      amount: 100.00
+                      balanceBefore: 600.00
+                      balanceAfter: 500.00
+                      status: "COMPLETED"
+                      requestPayload:
+                        amount: 100.00
+                        operationType: "DEBIT"
+                      responsePayload:
+                        accountId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+                        previousBalance: 600.00
+                        newBalance: 500.00
+                        operationType: "DEBIT"
+                      timestamp: "2026-04-20T10:15:00Z"
+                sinTransacciones:
+                  summary: Cuenta sin transacciones
+                  value: []
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+components:
+
+  schemas:
+
+    CreateTransactionRequest:
+      type: object
+      description: Payload requerido para procesar una transacción financiera
+      required:
+        - accountId
+        - transactionType
+        - amount
+      properties:
+        accountId:
+          type: string
+          format: uuid
+          description: Identificador único de la cuenta sobre la que se opera
+          example: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+        transactionType:
+          type: string
+          enum:
+            - CONSIGNACION
+            - RETIRO
+          description: |
+            Tipo de operación financiera:
+            - `CONSIGNACION`: depósito de dinero en la cuenta (`saldo += amount`)
+            - `RETIRO`: extracción de dinero de la cuenta (`saldo -= amount`)
+          example: "CONSIGNACION"
+        amount:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          description: Monto de la operación. Debe ser estrictamente mayor a 0.
+          example: 200.00
+
+    TransactionResponse:
+      type: object
+      description: Representación completa de una transacción financiera
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Identificador único de la transacción
+          example: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        accountId:
+          type: string
+          format: uuid
+          description: Identificador de la cuenta sobre la que se operó
+          example: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+        transactionType:
+          type: string
+          enum:
+            - CONSIGNACION
+            - RETIRO
+          description: Tipo de operación financiera
+          example: "CONSIGNACION"
+        amount:
+          type: number
+          format: double
+          description: Monto de la operación. Siempre positivo.
+          example: 200.00
+        balanceBefore:
+          type: number
+          format: double
+          nullable: true
+          description: |
+            Saldo de la cuenta antes de la operación.
+            `null` si la transacción falló antes de completar la validación con product-service.
+          example: 500.00
+        balanceAfter:
+          type: number
+          format: double
+          nullable: true
+          description: |
+            Saldo de la cuenta después de la operación.
+            `null` si la transacción no llegó a estado `COMPLETED`.
+          example: 700.00
+        status:
+          type: string
+          enum:
+            - PENDING
+            - COMPLETED
+            - FAILED
+          description: |
+            Estado del ciclo de vida de la transacción:
+            - `PENDING`: iniciada, aún no procesada
+            - `COMPLETED`: saldo actualizado exitosamente
+            - `FAILED`: error en validación o en la integración con product-service
+          example: "COMPLETED"
+        requestPayload:
+          type: object
+          nullable: true
+          description: |
+            Payload enviado a product-service en C-REST-003.
+            `null` si la transacción falló antes de llamar a C-REST-003.
+          properties:
+            amount:
+              type: number
+              format: double
+            operationType:
+              type: string
+              enum:
+                - CREDIT
+                - DEBIT
+          example:
+            amount: 200.00
+            operationType: "CREDIT"
+        responsePayload:
+          type: object
+          nullable: true
+          description: |
+            Respuesta recibida de product-service tras C-REST-003.
+            `null` si la transacción no completó C-REST-003 exitosamente.
+          properties:
+            accountId:
+              type: string
+              format: uuid
+            previousBalance:
+              type: number
+              format: double
+            newBalance:
+              type: number
+              format: double
+            operationType:
+              type: string
+              enum:
+                - CREDIT
+                - DEBIT
+          example:
+            accountId: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+            previousBalance: 500.00
+            newBalance: 700.00
+            operationType: "CREDIT"
+        timestamp:
+          type: string
+          format: date-time
+          description: Fecha y hora UTC en que se creó la transacción
+          example: "2026-04-20T15:30:00Z"
+
+    ErrorResponse:
+      type: object
+      description: Formato estándar para errores de negocio, validaciones y fallos del sistema
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          description: Momento exacto en que ocurrió el error (UTC)
+          example: "2026-04-20T15:30:00Z"
+        status:
+          type: integer
+          description: Código HTTP del error
+          example: 422
+        error:
+          type: string
+          description: Nombre del tipo de error HTTP
+          example: "Unprocessable Entity"
+        message:
+          type: string
+          description: Mensaje en lenguaje claro para mostrar en el frontend
+          example: "Saldo insuficiente. Saldo disponible: $300.00. Monto solicitado: $800.00"
+        path:
+          type: string
+          description: URL que originó el error
+          example: "/api/v1/transactions"
+
+  parameters:
+
+    AccountIdQueryParam:
+      name: accountId
+      in: query
+      required: true
+      description: Identificador UUID de la cuenta cuyas transacciones se desean consultar
+      schema:
+        type: string
+        format: uuid
+      example: "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+
+  responses:
+
+    BadRequest:
+      description: El JSON enviado viola restricciones de estructura o formato
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: "2026-04-20T15:30:00Z"
+            status: 400
+            error: "Bad Request"
+            message: "El campo 'amount' debe ser mayor a 0"
+            path: "/api/v1/transactions"
+
+    Unauthorized:
+      description: Token JWT ausente, inválido o expirado
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: "2026-04-20T15:30:00Z"
+            status: 401
+            error: "Unauthorized"
+            message: "Token de autenticación inválido o expirado"
+            path: "/api/v1/transactions"
+
+    Forbidden:
+      description: Token válido pero el usuario no tiene permisos para esta operación
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: "2026-04-20T15:30:00Z"
+            status: 403
+            error: "Forbidden"
+            message: "No tiene permisos para realizar esta operación"
+            path: "/api/v1/transactions"
+
+    NotFound:
+      description: La cuenta especificada no existe en product-service
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: "2026-04-20T15:30:00Z"
+            status: 404
+            error: "Not Found"
+            message: "Cuenta no encontrada con id: 3fa85f64-5717-4562-b3fc-2c963f66afa6"
+            path: "/api/v1/transactions"
+
+    UnprocessableEntity:
+      description: |
+        La solicitud es técnicamente correcta pero viola una regla de negocio:
+        - Cuenta en estado `INACTIVA` o `CANCELADA`
+        - Saldo insuficiente para un retiro
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            cuentaInactiva:
+              summary: Cuenta no activa
+              value:
+                timestamp: "2026-04-20T15:30:00Z"
+                status: 422
+                error: "Unprocessable Entity"
+                message: "La cuenta no está activa. Estado actual: INACTIVA"
+                path: "/api/v1/transactions"
+            saldoInsuficiente:
+              summary: Saldo insuficiente para retiro
+              value:
+                timestamp: "2026-04-20T15:30:00Z"
+                status: 422
+                error: "Unprocessable Entity"
+                message: "Saldo insuficiente. Saldo disponible: $300.00. Monto solicitado: $800.00"
+                path: "/api/v1/transactions"
+
+    ServiceUnavailable:
+      description: |
+        `System-product-service` no está disponible.
+        El Circuit Breaker está abierto o se superó el timeout de 5s.
+        La transacción fue marcada como `FAILED`. El cliente debe reintentar más tarde.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: "2026-04-20T15:30:00Z"
+            status: 503
+            error: "Service Unavailable"
+            message: "El servicio de productos no está disponible. Intente nuevamente más tarde."
+            path: "/api/v1/transactions"
+
+    InternalServerError:
+      description: Error inesperado del sistema (fallo de base de datos, excepción no controlada)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            timestamp: "2026-04-20T15:30:00Z"
+            status: 500
+            error: "Internal Server Error"
+            message: "Ocurrió un error inesperado. Por favor contacte al administrador."
+            path: "/api/v1/transactions"
+
+  securitySchemes:
+
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Token JWT emitido por Keycloak (RS256).
+        Obtener vía: `POST {KEYCLOAK_URL}/realms/{realm}/protocol/openid-connect/token`
